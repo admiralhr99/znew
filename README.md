@@ -20,7 +20,6 @@ znew [-q] [-d] [-i] [-l] [file]
   -d    don't append anything to the file, just print the new lines to stdout
   -i    case-insensitive comparison (output keeps the original case)
   -l    lock the file while reading and appending (Linux/macOS/BSD)
-  -t    accepted for anew compatibility; trimming is always on
 ```
 
 ```bash
@@ -33,7 +32,7 @@ subfinder -d a.com -silent | znew -l -q all_subs.txt &
 amass enum -passive -d a.com | znew -l -q all_subs.txt &
 ```
 
-Differences from anew: leading/trailing whitespace is always trimmed and blank lines are ignored (anew needs `-t` for trimming and keeps one blank line).
+Differences from anew: leading/trailing whitespace is always trimmed and blank lines are ignored, so anew's `-t` flag isn't needed (drop it when switching).
 
 
 ## Installation

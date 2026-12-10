@@ -35,7 +35,6 @@ func main() {
 	flag.BoolVar(&opts.dryRun, "d", false, "don't append anything to the file, just print the new lines to stdout")
 	flag.BoolVar(&opts.ignoreCase, "i", false, "case-insensitive comparison (output keeps the original case)")
 	flag.BoolVar(&opts.lock, "l", false, "lock the file while reading and appending, so parallel znew runs on it don't duplicate or interleave lines")
-	flag.Bool("t", true, "trim leading and trailing whitespace (always on; accepted for anew compatibility)")
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "Usage: znew [-q] [-d] [-i] [-l] [file]\n\n")
 		fmt.Fprintf(os.Stderr, "Reads lines from stdin, prints the ones not already in <file>, and appends them to it.\n\n")
