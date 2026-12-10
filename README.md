@@ -3,10 +3,30 @@ This project contains refactored code originally developed by https://github.com
 
 ## Features
 
-- Efficient memory usage
-- Fast processing speed
-- User-friendly command-line interface
-- Detailed logging and error handling
+- Efficient memory usage: duplicate lines cost no allocations, buffers grow only for long lines (up to 16 MB)
+- Fast: buffered stdout and file writes, flushed whenever the input goes idle, so `tail -f | znew` still streams
+- Safe appends: adds a missing trailing newline before appending, refuses to append if the existing file can't be read fully
+- Survives `| head` and Ctrl+C: new lines are still saved to the file
+- Case-insensitive mode for hostnames and subdomains (`-i`)
+- Non-zero exit status on errors
+
+## Usage
+
+```
+znew [-q] [-d] [-i] [file]
+
+  -q    quiet mode (no output at all)
+  -d    don't append anything to the file, just print the new lines to stdout
+  -i    case-insensitive comparison (output keeps the original case)
+```
+
+```bash
+subfinder -d target.com -silent | znew subs.txt | httpx -silent
+cat new_urls.txt | znew -d urls.txt      # preview what's new without touching urls.txt
+cat hosts.txt | znew -i -q hosts_all.txt # merge silently, ignoring case
+```
+
+Leading/trailing whitespace and blank lines are ignored.
 
 
 ## Installation

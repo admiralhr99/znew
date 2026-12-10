@@ -2,131 +2,310 @@ package main
 
 import (
 	"bufio"
+	"bytes"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
-	"strings"
+	"os/signal"
+	"sync"
+	"syscall"
+	"unicode/utf8"
 )
 
 const (
-	// Constants for performance optimization
-	readBufferSize  = 16 * 1024 * 1024 // 16MB read buffer
-	writeBufferSize = 8 * 1024 * 1024  // 8MB write buffer
+	readBufferSize  = 64 * 1024        // bufio.Reader size for stdin and the existing file
+	maxLineSize     = 16 * 1024 * 1024 // longest accepted line
+	writeBufferSize = 256 * 1024       // buffer for stdout and the output file
 )
 
-func main() {
-	var quietMode, dryRun bool
-	flag.BoolVar(&quietMode, "q", false, "quiet mode (no output at all)")
-	flag.BoolVar(&dryRun, "d", false, "don't append anything to the file, just print the new lines to stdout")
-
-	// Parse flags after defining them, but before accessing them
-	flag.Parse()
-
-	// Get non-flag arguments
-	args := flag.Args()
-	var fn string
-	if len(args) > 0 {
-		fn = args[0]
-	}
-
-	// Create a map to track existing lines
-	// Using map[string]struct{} is more memory efficient than map[string]bool
-	existingLines := make(map[string]struct{})
-
-	// Load existing lines if a file was specified
-	if fn != "" {
-		if err := loadExistingLines(fn, existingLines); err != nil {
-			fmt.Fprintf(os.Stderr, "warning: failed to fully load existing file: %s\n", err)
-		}
-	}
-
-	// Open file for writing if needed
-	var outFile *os.File
-	var writer *bufio.Writer
-	if fn != "" && !dryRun {
-		var err error
-		outFile, err = os.OpenFile(fn, os.O_APPEND|os.O_WRONLY|os.O_CREATE, 0644)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "failed to open file for writing: %s\n", err)
-			return
-		}
-		defer outFile.Close()
-
-		// Use buffered writer for better performance
-		writer = bufio.NewWriterSize(outFile, writeBufferSize)
-		defer writer.Flush()
-	}
-
-	// Process stdin
-	processInput(existingLines, writer, quietMode)
+type options struct {
+	quiet      bool
+	dryRun     bool
+	ignoreCase bool
+	file       string
 }
 
-// loadExistingLines reads an existing file to populate the line map
-func loadExistingLines(fn string, existingLines map[string]struct{}) error {
-	file, err := os.Open(fn)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil // File doesn't exist yet, which is fine
+func main() {
+	var opts options
+	flag.BoolVar(&opts.quiet, "q", false, "quiet mode (no output at all)")
+	flag.BoolVar(&opts.dryRun, "d", false, "don't append anything to the file, just print the new lines to stdout")
+	flag.BoolVar(&opts.ignoreCase, "i", false, "case-insensitive comparison (output keeps the original case)")
+	flag.Usage = func() {
+		fmt.Fprintf(os.Stderr, "Usage: znew [-q] [-d] [-i] [file]\n\n")
+		fmt.Fprintf(os.Stderr, "Reads lines from stdin, prints the ones not already in <file>, and appends them to it.\n\n")
+		flag.PrintDefaults()
+	}
+	flag.Parse()
+	opts.file = flag.Arg(0)
+
+	// A closed stdout (e.g. `| head`) must not kill us before the file is
+	// written; with SIGPIPE ignored the write returns EPIPE and we handle it.
+	signal.Ignore(syscall.SIGPIPE)
+
+	if err := run(opts, os.Stdin, os.Stdout, true); err != nil {
+		fmt.Fprintf(os.Stderr, "znew: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+// state holds everything that must be flushed consistently, including from
+// the signal handler.
+type state struct {
+	mu           sync.Mutex
+	stdout       *bufio.Writer
+	stdoutBroken bool
+	file         *os.File
+	fileW        *bufio.Writer
+	needNewline  bool // existing file does not end with '\n'
+}
+
+func (s *state) flush() error {
+	var firstErr error
+	if s.stdout != nil && !s.stdoutBroken {
+		if err := s.stdout.Flush(); err != nil {
+			if !isBrokenPipe(err) {
+				firstErr = fmt.Errorf("writing stdout: %w", err)
+			}
+			s.stdoutBroken = true
 		}
+	}
+	if s.fileW != nil {
+		if err := s.fileW.Flush(); err != nil && firstErr == nil {
+			firstErr = fmt.Errorf("writing %s: %w", s.file.Name(), err)
+		}
+	}
+	return firstErr
+}
+
+func (s *state) close() error {
+	err := s.flush()
+	if s.file != nil {
+		if cerr := s.file.Close(); cerr != nil && err == nil {
+			err = fmt.Errorf("closing %s: %w", s.file.Name(), cerr)
+		}
+		s.file = nil
+	}
+	return err
+}
+
+func run(opts options, in io.Reader, out io.Writer, handleSignals bool) (err error) {
+	seen := newSet(opts.ignoreCase)
+
+	needNewline := false
+	if opts.file != "" {
+		needNewline, err = loadExisting(opts.file, seen)
+		if err != nil {
+			// Appending without a complete view of the file would write duplicates.
+			return err
+		}
+	}
+
+	st := &state{needNewline: needNewline}
+	if !opts.quiet {
+		st.stdout = bufio.NewWriterSize(out, writeBufferSize)
+	}
+	if opts.file != "" && !opts.dryRun {
+		f, err := os.OpenFile(opts.file, os.O_APPEND|os.O_WRONLY|os.O_CREATE, 0o644)
+		if err != nil {
+			return fmt.Errorf("opening %s for writing: %w", opts.file, err)
+		}
+		st.file = f
+		st.fileW = bufio.NewWriterSize(f, writeBufferSize)
+	}
+	defer func() {
+		st.mu.Lock()
+		if cerr := st.close(); cerr != nil && err == nil {
+			err = cerr
+		}
+		st.mu.Unlock()
+	}()
+
+	if st.stdout == nil && st.fileW == nil {
+		// Nothing to produce (-q with no file, or -q -d). Still consume stdin
+		// so the producer doesn't die on a broken pipe.
+		_, err := io.Copy(io.Discard, in)
 		return err
 	}
-	defer file.Close()
 
-	// Create a buffered scanner with a large buffer for efficiency
-	scanner := bufio.NewScanner(file)
-	buf := make([]byte, readBufferSize)
-	scanner.Buffer(buf, readBufferSize)
-
-	// Read lines and add to map
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line != "" {
-			existingLines[line] = struct{}{}
-		}
+	if handleSignals {
+		sigs := make(chan os.Signal, 1)
+		signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM)
+		defer signal.Stop(sigs)
+		go func() {
+			sig, ok := <-sigs
+			if !ok {
+				return
+			}
+			st.mu.Lock()
+			_ = st.close()
+			code := 130
+			if sig == syscall.SIGTERM {
+				code = 143
+			}
+			os.Exit(code)
+		}()
 	}
 
-	return scanner.Err()
+	br := bufio.NewReaderSize(in, readBufferSize)
+	lr := lineReader{r: br}
+	for {
+		line, rerr := lr.next()
+		if len(line) > 0 {
+			st.mu.Lock()
+			werr := processLine(st, seen, line)
+			// Flush only when the next read would hit the OS (and might block),
+			// so output stays batched under load but is never held back while
+			// the producer is idle (e.g. `tail -f | znew`).
+			if werr == nil && br.Buffered() == 0 {
+				werr = st.flush()
+			}
+			done := st.stdoutBroken && st.fileW == nil
+			st.mu.Unlock()
+			if werr != nil {
+				return werr
+			}
+			if done {
+				return nil // nobody is listening and there's no file to update
+			}
+		}
+		if rerr != nil {
+			if rerr == io.EOF {
+				return nil
+			}
+			return fmt.Errorf("reading stdin: %w", rerr)
+		}
+	}
 }
 
-// processInput handles the stdin
-func processInput(existingLines map[string]struct{}, writer *bufio.Writer, quietMode bool) {
-	scanner := bufio.NewScanner(os.Stdin)
-
-	// Use a larger buffer for scanner to handle long lines
-	buf := make([]byte, readBufferSize)
-	scanner.Buffer(buf, readBufferSize)
-
-	// Process each line from stdin
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			continue
-		}
-
-		// Check if this is a new line
-		if _, exists := existingLines[line]; !exists {
-			// Add to our tracking map
-			existingLines[line] = struct{}{}
-
-			// Output the line if not in quiet mode
-			if !quietMode {
-				fmt.Println(line)
+func processLine(st *state, seen *set, line []byte) error {
+	if !seen.add(line) {
+		return nil
+	}
+	if st.stdout != nil && !st.stdoutBroken {
+		st.stdout.Write(line)
+		if err := st.stdout.WriteByte('\n'); err != nil {
+			if !isBrokenPipe(err) {
+				return fmt.Errorf("writing stdout: %w", err)
 			}
-
-			// Write to file if we have a writer
-			if writer != nil {
-				fmt.Fprintln(writer, line)
-			}
+			st.stdoutBroken = true
 		}
 	}
+	if st.fileW != nil {
+		if st.needNewline {
+			st.fileW.WriteByte('\n')
+			st.needNewline = false
+		}
+		st.fileW.Write(line)
+		if err := st.fileW.WriteByte('\n'); err != nil {
+			return fmt.Errorf("writing %s: %w", st.file.Name(), err)
+		}
+	}
+	return nil
+}
 
-	// Check for scanner errors
-	if err := scanner.Err(); err != nil {
-		fmt.Fprintf(os.Stderr, "error reading input: %s\n", err)
+// loadExisting reads fn into seen. It reports whether the file is non-empty
+// and lacks a trailing newline. A missing file is not an error.
+func loadExisting(fn string, seen *set) (bool, error) {
+	f, err := os.Open(fn)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, fmt.Errorf("reading %s: %w", fn, err)
+	}
+	defer f.Close()
+
+	needNewline := false
+	if fi, err := f.Stat(); err == nil && fi.Mode().IsRegular() && fi.Size() > 0 {
+		last := make([]byte, 1)
+		if _, err := f.ReadAt(last, fi.Size()-1); err == nil && last[0] != '\n' {
+			needNewline = true
+		}
 	}
 
-	// Final flush to ensure everything is written
-	if writer != nil {
-		writer.Flush()
+	lr := lineReader{r: bufio.NewReaderSize(f, readBufferSize)}
+	for {
+		line, err := lr.next()
+		if len(line) > 0 {
+			seen.add(line)
+		}
+		if err != nil {
+			if err == io.EOF {
+				return needNewline, nil
+			}
+			return false, fmt.Errorf("reading %s: %w", fn, err)
+		}
 	}
+}
+
+// lineReader yields whitespace-trimmed lines. The returned slice is only valid
+// until the next call.
+type lineReader struct {
+	r       *bufio.Reader
+	scratch []byte
+}
+
+var errLineTooLong = fmt.Errorf("line longer than %d bytes", maxLineSize)
+
+func (l *lineReader) next() ([]byte, error) {
+	frag, err := l.r.ReadSlice('\n')
+	if err == bufio.ErrBufferFull {
+		l.scratch = append(l.scratch[:0], frag...)
+		for err == bufio.ErrBufferFull {
+			frag, err = l.r.ReadSlice('\n')
+			if len(l.scratch)+len(frag) > maxLineSize {
+				return nil, errLineTooLong
+			}
+			l.scratch = append(l.scratch, frag...)
+		}
+		frag = l.scratch
+	}
+	return bytes.TrimSpace(frag), err
+}
+
+// set is a string set keyed by line content. Lookups with a []byte key don't
+// allocate, so duplicate lines (the common case in recon) are free.
+type set struct {
+	m          map[string]struct{}
+	ignoreCase bool
+	lower      []byte
+}
+
+func newSet(ignoreCase bool) *set {
+	return &set{m: make(map[string]struct{}), ignoreCase: ignoreCase}
+}
+
+// add inserts line and reports whether it was new.
+func (s *set) add(line []byte) bool {
+	key := line
+	if s.ignoreCase {
+		key = s.fold(line)
+	}
+	if _, ok := s.m[string(key)]; ok {
+		return false
+	}
+	s.m[string(key)] = struct{}{}
+	return true
+}
+
+func (s *set) fold(b []byte) []byte {
+	for _, c := range b {
+		if c >= utf8.RuneSelf {
+			return bytes.ToLower(b)
+		}
+	}
+	s.lower = s.lower[:0]
+	for _, c := range b {
+		if 'A' <= c && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		s.lower = append(s.lower, c)
+	}
+	return s.lower
+}
+
+func isBrokenPipe(err error) bool {
+	return errors.Is(err, syscall.EPIPE)
 }
