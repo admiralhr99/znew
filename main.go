@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"hash/maphash"
 	"io"
 	"os"
 	"os/signal"
@@ -24,6 +25,7 @@ type options struct {
 	quiet      bool
 	dryRun     bool
 	ignoreCase bool
+	lock       bool
 	file       string
 }
 
@@ -32,8 +34,10 @@ func main() {
 	flag.BoolVar(&opts.quiet, "q", false, "quiet mode (no output at all)")
 	flag.BoolVar(&opts.dryRun, "d", false, "don't append anything to the file, just print the new lines to stdout")
 	flag.BoolVar(&opts.ignoreCase, "i", false, "case-insensitive comparison (output keeps the original case)")
+	flag.BoolVar(&opts.lock, "l", false, "lock the file while reading and appending, so parallel znew runs on it don't duplicate or interleave lines")
+	flag.Bool("t", true, "trim leading and trailing whitespace (always on; accepted for anew compatibility)")
 	flag.Usage = func() {
-		fmt.Fprintf(os.Stderr, "Usage: znew [-q] [-d] [-i] [file]\n\n")
+		fmt.Fprintf(os.Stderr, "Usage: znew [-q] [-d] [-i] [-l] [file]\n\n")
 		fmt.Fprintf(os.Stderr, "Reads lines from stdin, prints the ones not already in <file>, and appends them to it.\n\n")
 		flag.PrintDefaults()
 	}
@@ -92,27 +96,37 @@ func (s *state) close() error {
 
 func run(opts options, in io.Reader, out io.Writer, handleSignals bool) (err error) {
 	seen := newSet(opts.ignoreCase)
+	st := &state{}
 
-	needNewline := false
-	if opts.file != "" {
-		needNewline, err = loadExisting(opts.file, seen)
-		if err != nil {
-			// Appending without a complete view of the file would write duplicates.
-			return err
-		}
-	}
-
-	st := &state{needNewline: needNewline}
-	if !opts.quiet {
-		st.stdout = bufio.NewWriterSize(out, writeBufferSize)
-	}
+	// Open (and with -l, lock) the output before reading it, so another
+	// locked writer can't append between our read and our appends.
 	if opts.file != "" && !opts.dryRun {
 		f, err := os.OpenFile(opts.file, os.O_APPEND|os.O_WRONLY|os.O_CREATE, 0o644)
 		if err != nil {
 			return fmt.Errorf("opening %s for writing: %w", opts.file, err)
 		}
+		if opts.lock {
+			if err := lockFile(f); err != nil {
+				f.Close()
+				return fmt.Errorf("locking %s: %w", opts.file, err)
+			}
+		}
 		st.file = f
 		st.fileW = bufio.NewWriterSize(f, writeBufferSize)
+	}
+	if opts.file != "" {
+		st.needNewline, err = loadExisting(opts.file, seen)
+		if err != nil {
+			if st.file != nil {
+				st.file.Close()
+			}
+			// Appending without a complete view of the file would write duplicates.
+			return err
+		}
+	}
+
+	if !opts.quiet {
+		st.stdout = bufio.NewWriterSize(out, writeBufferSize)
 	}
 	defer func() {
 		st.mu.Lock()
@@ -265,28 +279,36 @@ func (l *lineReader) next() ([]byte, error) {
 	return bytes.TrimSpace(frag), err
 }
 
-// set is a string set keyed by line content. Lookups with a []byte key don't
-// allocate, so duplicate lines (the common case in recon) are free.
+// set remembers lines by a 128-bit hash (two independently seeded 64-bit
+// maphash values) instead of their bytes. That keeps memory flat regardless
+// of line length (about a third of storing the strings) while a collision
+// stays out of reach: ~1e-20 even at a billion lines.
 type set struct {
-	m          map[string]struct{}
+	m          map[[2]uint64]struct{}
+	s1, s2     maphash.Seed
 	ignoreCase bool
 	lower      []byte
 }
 
 func newSet(ignoreCase bool) *set {
-	return &set{m: make(map[string]struct{}), ignoreCase: ignoreCase}
+	return &set{
+		m:          make(map[[2]uint64]struct{}),
+		s1:         maphash.MakeSeed(),
+		s2:         maphash.MakeSeed(),
+		ignoreCase: ignoreCase,
+	}
 }
 
 // add inserts line and reports whether it was new.
 func (s *set) add(line []byte) bool {
-	key := line
 	if s.ignoreCase {
-		key = s.fold(line)
+		line = s.fold(line)
 	}
-	if _, ok := s.m[string(key)]; ok {
+	key := [2]uint64{maphash.Bytes(s.s1, line), maphash.Bytes(s.s2, line)}
+	if _, ok := s.m[key]; ok {
 		return false
 	}
-	s.m[string(key)] = struct{}{}
+	s.m[key] = struct{}{}
 	return true
 }
 

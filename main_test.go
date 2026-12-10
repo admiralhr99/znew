@@ -2,9 +2,12 @@ package main
 
 import (
 	"bytes"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -113,5 +116,51 @@ func TestUnreadableExistingFileAborts(t *testing.T) {
 	dir := t.TempDir() // a directory can be opened but not read as lines
 	if err := run(options{file: dir}, strings.NewReader("a\n"), &bytes.Buffer{}, false); err == nil {
 		t.Fatal("expected error when the existing file cannot be read")
+	}
+}
+
+func TestParallelLockedWriters(t *testing.T) {
+	fn := filepath.Join(t.TempDir(), "all.txt")
+	// Each writer sees the same 2000 lines plus 500 of its own.
+	inputs := make([]string, 6)
+	for w := range inputs {
+		var b strings.Builder
+		for i := 0; i < 2000; i++ {
+			fmt.Fprintf(&b, "shared-%d.example.com\n", i)
+		}
+		for i := 0; i < 500; i++ {
+			fmt.Fprintf(&b, "w%d-%d.example.com\n", w, i)
+		}
+		inputs[w] = b.String()
+	}
+	var wg sync.WaitGroup
+	errs := make(chan error, len(inputs))
+	for _, in := range inputs {
+		wg.Add(1)
+		go func(in string) {
+			defer wg.Done()
+			errs <- run(options{file: fn, quiet: true, lock: true}, strings.NewReader(in), io.Discard, false)
+		}(in)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	lines := strings.Split(strings.TrimSuffix(readFile(t, fn), "\n"), "\n")
+	seen := map[string]bool{}
+	for _, l := range lines {
+		if seen[l] {
+			t.Fatalf("duplicate line %q", l)
+		}
+		if !strings.HasSuffix(l, ".example.com") {
+			t.Fatalf("corrupted line %q", l)
+		}
+		seen[l] = true
+	}
+	if want := 2000 + 6*500; len(lines) != want {
+		t.Fatalf("got %d lines, want %d", len(lines), want)
 	}
 }

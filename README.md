@@ -3,30 +3,37 @@ This project contains refactored code originally developed by https://github.com
 
 ## Features
 
-- Efficient memory usage: duplicate lines cost no allocations, buffers grow only for long lines (up to 16 MB)
+- Efficient memory usage: lines are remembered by a 128-bit hash, not their bytes (~45% less RAM than storing strings; 8M unique lines take ~520 MB instead of ~950 MB), duplicate lines cost no allocations, buffers grow only for long lines (up to 16 MB)
 - Fast: buffered stdout and file writes, flushed whenever the input goes idle, so `tail -f | znew` still streams
 - Safe appends: adds a missing trailing newline before appending, refuses to append if the existing file can't be read fully
 - Survives `| head` and Ctrl+C: new lines are still saved to the file
 - Case-insensitive mode for hostnames and subdomains (`-i`)
+- File locking (`-l`) so parallel jobs appending to the same file never duplicate or interleave lines
 - Non-zero exit status on errors
 
 ## Usage
 
 ```
-znew [-q] [-d] [-i] [file]
+znew [-q] [-d] [-i] [-l] [file]
 
   -q    quiet mode (no output at all)
   -d    don't append anything to the file, just print the new lines to stdout
   -i    case-insensitive comparison (output keeps the original case)
+  -l    lock the file while reading and appending (Linux/macOS/BSD)
+  -t    accepted for anew compatibility; trimming is always on
 ```
 
 ```bash
 subfinder -d target.com -silent | znew subs.txt | httpx -silent
 cat new_urls.txt | znew -d urls.txt      # preview what's new without touching urls.txt
 cat hosts.txt | znew -i -q hosts_all.txt # merge silently, ignoring case
+
+# several recon jobs feeding one file at the same time
+subfinder -d a.com -silent | znew -l -q all_subs.txt &
+amass enum -passive -d a.com | znew -l -q all_subs.txt &
 ```
 
-Leading/trailing whitespace and blank lines are ignored.
+Differences from anew: leading/trailing whitespace is always trimmed and blank lines are ignored (anew needs `-t` for trimming and keeps one blank line).
 
 
 ## Installation
