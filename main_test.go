@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -162,5 +163,62 @@ func TestParallelLockedWriters(t *testing.T) {
 	}
 	if want := 2000 + 6*500; len(lines) != want {
 		t.Fatalf("got %d lines, want %d", len(lines), want)
+	}
+}
+
+// TestMain lets a test re-run the binary's main() in a subprocess.
+func TestMain(m *testing.M) {
+	if os.Getenv("ZNEW_RUN_MAIN") == "1" {
+		os.Args = append([]string{"znew"}, strings.Fields(os.Getenv("ZNEW_ARGS"))...)
+		main()
+		os.Exit(0)
+	}
+	os.Exit(m.Run())
+}
+
+func runMain(t *testing.T, args, stdin string) (string, int) {
+	t.Helper()
+	cmd := exec.Command(os.Args[0], "-test.run=^$")
+	cmd.Env = append(os.Environ(), "ZNEW_RUN_MAIN=1", "ZNEW_ARGS="+args)
+	cmd.Stdin = strings.NewReader(stdin)
+	out, err := cmd.Output()
+	code := 0
+	if ee, ok := err.(*exec.ExitError); ok {
+		code = ee.ExitCode()
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	return string(out), code
+}
+
+func TestFlagAfterFileIsRejected(t *testing.T) {
+	fn := writeFile(t, "a\n")
+	out, code := runMain(t, fn+" -d", "a\nb\n")
+	if code != 2 {
+		t.Fatalf("exit code = %d, want 2 (stdout %q)", code, out)
+	}
+	if got := readFile(t, fn); got != "a\n" {
+		t.Fatalf("file modified despite the rejected arguments: %q", got)
+	}
+	// Flags before the file still work.
+	out, code = runMain(t, "-d "+fn, "a\nb\n")
+	if code != 0 || out != "b\n" || readFile(t, fn) != "a\n" {
+		t.Fatalf("-d before file: code=%d out=%q file=%q", code, out, readFile(t, fn))
+	}
+}
+
+func TestDryRunMissingFile(t *testing.T) {
+	fn := filepath.Join(t.TempDir(), "absent.txt")
+	if got := runZnew(t, options{file: fn, dryRun: true}, "a\nb\na\n"); got != "a\nb\n" {
+		t.Fatalf("stdout = %q", got)
+	}
+	if _, err := os.Stat(fn); !os.IsNotExist(err) {
+		t.Fatal("dry run created the file")
+	}
+}
+
+func TestDryRunUnreadableFileAborts(t *testing.T) {
+	if err := run(options{file: t.TempDir(), dryRun: true}, strings.NewReader("a\n"), &bytes.Buffer{}, false); err == nil {
+		t.Fatal("expected error when the existing file cannot be read")
 	}
 }

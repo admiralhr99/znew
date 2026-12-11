@@ -34,6 +34,8 @@ amass enum -passive -d a.com | znew -l -q all_subs.txt &
 
 Differences from anew: leading/trailing whitespace is always trimmed and blank lines are ignored, so anew's `-t` flag isn't needed (drop it when switching).
 
+Flags must come before the file name: `znew -d subs.txt`, not `znew subs.txt -d`. Anything after the file name is rejected with exit status 2 instead of being silently ignored (which would have turned a dry run into a real append).
+
 
 ## Installation
 

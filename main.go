@@ -41,6 +41,14 @@ func main() {
 		flag.PrintDefaults()
 	}
 	flag.Parse()
+	// The flag package stops at the first non-flag argument, so in
+	// `znew subs.txt -d` the -d would be silently ignored and the file
+	// modified. Refuse anything after the file name instead.
+	if flag.NArg() > 1 {
+		fmt.Fprintf(os.Stderr, "znew: unexpected argument %q after the file name (flags must come before it)\n", flag.Arg(1))
+		flag.Usage()
+		os.Exit(2)
+	}
 	opts.file = flag.Arg(0)
 
 	// A closed stdout (e.g. `| head`) must not kill us before the file is
@@ -98,9 +106,12 @@ func run(opts options, in io.Reader, out io.Writer, handleSignals bool) (err err
 	st := &state{}
 
 	// Open (and with -l, lock) the output before reading it, so another
-	// locked writer can't append between our read and our appends.
+	// locked writer can't append between our read and our appends. The
+	// existing lines are read through the same descriptor, so the file we
+	// dedupe against is the one we lock and append to, even if the path is
+	// replaced in between.
 	if opts.file != "" && !opts.dryRun {
-		f, err := os.OpenFile(opts.file, os.O_APPEND|os.O_WRONLY|os.O_CREATE, 0o644)
+		f, err := os.OpenFile(opts.file, os.O_RDWR|os.O_APPEND|os.O_CREATE, 0o644)
 		if err != nil {
 			return fmt.Errorf("opening %s for writing: %w", opts.file, err)
 		}
@@ -110,23 +121,59 @@ func run(opts options, in io.Reader, out io.Writer, handleSignals bool) (err err
 				return fmt.Errorf("locking %s: %w", opts.file, err)
 			}
 		}
-		st.file = f
-		st.fileW = bufio.NewWriterSize(f, writeBufferSize)
-	}
-	if opts.file != "" {
-		st.needNewline, err = loadExisting(opts.file, seen)
-		if err != nil {
-			if st.file != nil {
-				st.file.Close()
-			}
+		if st.needNewline, err = loadExisting(f, seen); err != nil {
+			f.Close()
 			// Appending without a complete view of the file would write duplicates.
 			return err
+		}
+		st.file = f
+		st.fileW = bufio.NewWriterSize(f, writeBufferSize)
+	} else if opts.file != "" {
+		f, err := os.Open(opts.file)
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+			// nothing to compare against
+		case err != nil:
+			return fmt.Errorf("reading %s: %w", opts.file, err)
+		default:
+			_, err = loadExisting(f, seen)
+			f.Close()
+			if err != nil {
+				return err
+			}
 		}
 	}
 
 	if !opts.quiet {
 		st.stdout = bufio.NewWriterSize(out, writeBufferSize)
 	}
+	// Signal handling is set up before the deferred close below, so it is
+	// still active while that close flushes (defers run last-in, first-out).
+	if handleSignals {
+		sigs := make(chan os.Signal, 1)
+		done := make(chan struct{})
+		signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM)
+		defer func() {
+			signal.Stop(sigs)
+			close(done) // let the handler goroutine exit on a normal return
+		}()
+		go func() {
+			var sig os.Signal
+			select {
+			case sig = <-sigs:
+			case <-done:
+				return
+			}
+			st.mu.Lock()
+			_ = st.close()
+			code := 130
+			if sig == syscall.SIGTERM {
+				code = 143
+			}
+			os.Exit(code)
+		}()
+	}
+
 	defer func() {
 		st.mu.Lock()
 		if cerr := st.close(); cerr != nil && err == nil {
@@ -140,25 +187,6 @@ func run(opts options, in io.Reader, out io.Writer, handleSignals bool) (err err
 		// so the producer doesn't die on a broken pipe.
 		_, err := io.Copy(io.Discard, in)
 		return err
-	}
-
-	if handleSignals {
-		sigs := make(chan os.Signal, 1)
-		signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM)
-		defer signal.Stop(sigs)
-		go func() {
-			sig, ok := <-sigs
-			if !ok {
-				return
-			}
-			st.mu.Lock()
-			_ = st.close()
-			code := 130
-			if sig == syscall.SIGTERM {
-				code = 143
-			}
-			os.Exit(code)
-		}()
 	}
 
 	br := bufio.NewReaderSize(in, readBufferSize)
@@ -197,8 +225,7 @@ func processLine(st *state, seen *set, line []byte) error {
 		return nil
 	}
 	if st.stdout != nil && !st.stdoutBroken {
-		st.stdout.Write(line)
-		if err := st.stdout.WriteByte('\n'); err != nil {
+		if err := writeLine(st.stdout, line, false); err != nil {
 			if !isBrokenPipe(err) {
 				return fmt.Errorf("writing stdout: %w", err)
 			}
@@ -206,29 +233,36 @@ func processLine(st *state, seen *set, line []byte) error {
 		}
 	}
 	if st.fileW != nil {
-		if st.needNewline {
-			st.fileW.WriteByte('\n')
-			st.needNewline = false
-		}
-		st.fileW.Write(line)
-		if err := st.fileW.WriteByte('\n'); err != nil {
+		if err := writeLine(st.fileW, line, st.needNewline); err != nil {
 			return fmt.Errorf("writing %s: %w", st.file.Name(), err)
 		}
+		st.needNewline = false
 	}
 	return nil
 }
 
-// loadExisting reads fn into seen. It reports whether the file is non-empty
-// and lacks a trailing newline. A missing file is not an error.
-func loadExisting(fn string, seen *set) (bool, error) {
-	f, err := os.Open(fn)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return false, nil
+// writeLine writes line and a newline to w, preceded by a newline when
+// leadingNewline is set (the existing file didn't end with one).
+func writeLine(w *bufio.Writer, line []byte, leadingNewline bool) error {
+	if leadingNewline {
+		if err := w.WriteByte('\n'); err != nil {
+			return err
 		}
+	}
+	if _, err := w.Write(line); err != nil {
+		return err
+	}
+	return w.WriteByte('\n')
+}
+
+// loadExisting reads the lines of f, from its start, into seen. It reports
+// whether the file is non-empty and lacks a trailing newline. f may be opened
+// with O_APPEND: moving its offset for reading doesn't affect where appends go.
+func loadExisting(f *os.File, seen *set) (bool, error) {
+	fn := f.Name()
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
 		return false, fmt.Errorf("reading %s: %w", fn, err)
 	}
-	defer f.Close()
 
 	needNewline := false
 	if fi, err := f.Stat(); err == nil && fi.Mode().IsRegular() && fi.Size() > 0 {
